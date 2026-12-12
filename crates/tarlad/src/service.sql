@@ -61,3 +61,17 @@ SELECT run_id,event_id FROM outbox_events WHERE acked_at IS NULL AND event_type=
 AND json_extract(payload_json,'$.final_state')='succeeded';
 
 CREATE TABLE IF NOT EXISTS service_terminal_input(run_id TEXT PRIMARY KEY, interactive INTEGER NOT NULL CHECK(interactive IN (0,1)));
+
+-- Local supervisor projections only. Old daemons can ignore these tables.
+CREATE TABLE IF NOT EXISTS delivery_goals (
+    id TEXT PRIMARY KEY, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_ops (
+    id TEXT NOT NULL REFERENCES delivery_goals(id), op_id TEXT NOT NULL,
+    actor TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL,
+    launch_run TEXT UNIQUE, requirement INTEGER NOT NULL, PRIMARY KEY(id, op_id)
+);
+CREATE TABLE IF NOT EXISTS delivery_locks (
+    id TEXT NOT NULL REFERENCES delivery_goals(id), step TEXT NOT NULL,
+    scope TEXT NOT NULL, holder TEXT NOT NULL, PRIMARY KEY(id, step)
+);

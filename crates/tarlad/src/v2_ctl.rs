@@ -262,7 +262,7 @@ pub async fn post_goal(State(s): State<S>, headers: HeaderMap, Json(v): Json<Val
         .unwrap_or_default();
     let op_id = v["op_id"].as_str();
     let corr = v["correlation_id"].as_str();
-    let out = bot_session::send_goal(&s, bot_id, objective, accept, op_id, None, corr, 0).await?;
+    let out = bot_session::send_goal(&s, bot_id, objective, accept, op_id, None, corr, 0, None)?;
     Ok(Json(out))
 }
 

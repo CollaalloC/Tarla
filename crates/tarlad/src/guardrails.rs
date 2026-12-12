@@ -299,56 +299,102 @@ pub fn run_check_before_done(
     let output = cmd
         .output()
         .with_context(|| format!("failed to execute verifier `{}`", verifier.command))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-
-    if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
-        if let Some(passed) = parsed["passed"].as_bool() {
-            let fb = parsed["feedback"].as_str().unwrap_or(if passed {
-                "verified"
-            } else {
-                "verification failed"
-            });
-            let gated = gate_output(
-                runtime_dir,
-                &format!("verify-{run_id}"),
-                fb,
-                DEFAULT_RESULT_GATE_CHARS,
-            )?;
-            return Ok(VerifierVerdict {
-                passed,
-                feedback: gated.text,
-            });
-        }
-    }
-
-    let combined = if stderr.is_empty() {
-        stdout
-    } else if stdout.is_empty() {
-        stderr
-    } else {
-        format!("{stdout}\n{stderr}")
-    };
+    let verdict = verifier_verdict(&output.stdout, output.status.code());
     let gated = gate_output(
         runtime_dir,
         &format!("verify-{run_id}"),
-        if combined.is_empty() {
-            "verifier completed"
-        } else {
-            &combined
-        },
+        &verdict.feedback,
         DEFAULT_RESULT_GATE_CHARS,
     )?;
     Ok(VerifierVerdict {
-        passed: output.status.success(),
+        passed: verdict.passed,
         feedback: gated.text,
     })
+}
+
+// A verifier must both finish normally and attest success. Preserve the
+// verifier's actual rework advice on a negative verdict, even on exit 1.
+fn verifier_verdict(stdout: &[u8], exit: Option<i32>) -> VerifierVerdict {
+    #[derive(Deserialize)]
+    struct Report {
+        passed: bool,
+        feedback: Option<String>,
+    }
+    let status = || match exit {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".to_owned(),
+    };
+    // Serde also accepts positional arrays for structs. Require an object
+    // so that the verifier actually named the "passed" field.
+    let report = serde_json::from_slice::<Report>(stdout)
+        .ok()
+        .filter(|_| stdout.trim_ascii_start().starts_with(b"{"));
+    match report {
+        Some(Report {
+            passed: false,
+            feedback,
+        }) => VerifierVerdict {
+            passed: false,
+            feedback: feedback.unwrap_or_else(|| "verification failed".to_owned()),
+        },
+        Some(report) if exit == Some(0) => VerifierVerdict {
+            passed: true,
+            feedback: report.feedback.unwrap_or_else(|| "verified".to_owned()),
+        },
+        Some(_) => VerifierVerdict {
+            passed: false,
+            feedback: format!("verifier reported success but failed ({})", status()),
+        },
+        None => VerifierVerdict {
+            passed: false,
+            feedback: format!(
+                "invalid verifier report ({}): expected JSON with boolean passed",
+                status()
+            ),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checkpoints::capture_worktree;
+
+    #[test]
+    fn verifier_requires_successful_exit_and_explicit_verdict() {
+        let ok = br#"{"passed":true,"feedback":"LGTM"}"#;
+        assert!(verifier_verdict(ok, Some(0)).passed);
+        for code in [Some(1), Some(7), None] {
+            let verdict = verifier_verdict(ok, code);
+            assert!(!verdict.passed);
+            assert!(!verdict.feedback.contains("LGTM"));
+        }
+        assert!(verifier_verdict(ok, Some(7))
+            .feedback
+            .contains("exit code 7"));
+        for invalid in [
+            "",
+            "ok",
+            "{",
+            "{}",
+            "[true, null]",
+            r#"{"passed":"true"}"#,
+            r#"{"passed":false,"passed":true}"#,
+            r#"{"passed":true} trailing"#,
+        ] {
+            assert!(!verifier_verdict(invalid.as_bytes(), Some(0)).passed);
+        }
+    }
+
+    #[test]
+    fn verifier_preserves_rework_feedback_on_failure() {
+        let failure = br#"{"passed":false,"feedback":"missing VERIFIED_OK"}"#;
+        for code in [Some(0), Some(1)] {
+            let verdict = verifier_verdict(failure, code);
+            assert!(!verdict.passed);
+            assert_eq!(verdict.feedback, "missing VERIFIED_OK");
+        }
+    }
 
     #[test]
     fn eight_thousand_char_gate_spills_to_disk_and_pages_lines() -> Result<()> {

@@ -167,7 +167,7 @@ enum Command {
         #[arg(long)]
         via_supervisor: bool,
     },
-    /// Compact JSON orchestration CLI (`bots`, `send-goal`, `cancel-goal`, `emit`, `memory`, `switch-engine`, `rollback`, `exec-op`).
+    /// Compact JSON commands for orchestration, delivery and recent transcripts.
     Ctl(ctl::CtlArgs),
 }
 #[derive(Copy, Clone, ValueEnum)]

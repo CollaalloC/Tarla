@@ -4,6 +4,8 @@ Tarla 是按工作空间运行的个人智能体。每个空间指定一个主�
 
 [预编译核心程序和校验方法](docs/core-binaries.md)适用于 Linux x86-64、Linux ARM64、macOS Apple Silicon 和 Windows x64。
 
+[V3 交付核心与批量读取](docs/Tarla_V3_Core.md)介绍本地 Agent 的认领、交接、独立验收、验证命令和回退步骤。
+
 ## 在一台机器上启动
 
 从仓库根目录执行以下命令。需要稳定版 Rust。SQLite 随 Rust 依赖编译。

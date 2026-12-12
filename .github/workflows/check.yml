@@ -123,6 +123,11 @@ jobs:
       - name: V2.0 event microkernel, botflow orchestration, sync ledger and safety guardrails
         if: "!cancelled() && steps.binaries.outcome == 'success'"
         run: python3 tests/v2_botflow_e2e.py
+      - name: V3 local delivery and bounded snapshot reads
+        if: "!cancelled() && steps.binaries.outcome == 'success'"
+        run: |
+          python3 tests/v3_delivery.py
+          python3 tests/v3_read.py
       - name: Rebuild and query the Mnemosyne index with its published SDK
         if: "!cancelled() && steps.binaries.outcome == 'success'"
         run: |

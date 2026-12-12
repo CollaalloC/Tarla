@@ -390,7 +390,7 @@ pub fn set_human_lease(s: &Service, bot_id: &str, duration_secs: Option<i64>) ->
     )?;
     s.rev_wake.notify_waiters();
     if until.is_none() {
-        s.botflow_wake.notify_waiters();
+        s.botflow_wake.notify_one();
     }
     Ok(json!({
         "bot_id": bot_id,
@@ -407,20 +407,22 @@ pub fn mark_human_lease_for_terminal(db: &Connection, terminal_id: &str, expires
     );
 }
 
-fn bot_has_active_run(db: &Connection, conversation_id: &str) -> Result<bool> {
-    let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM runs
-         WHERE conversation_id = ?1
-           AND observed_state NOT IN ('succeeded','failed','aborted','cancelled','canceled')",
+pub(crate) fn bot_has_active_run(db: &Connection, conversation_id: &str) -> Result<bool> {
+    let busy: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM runs
+             WHERE conversation_id = ?1
+               AND observed_state NOT IN ('succeeded','failed','aborted','cancelled','canceled')
+         )",
         [conversation_id],
         |r| r.get(0),
     )?;
-    Ok(count > 0)
+    Ok(busy)
 }
 
 /// Dispatch a persistent V2 ROS 2 Action to `bot_id` (local or remote executor node).
 #[allow(clippy::too_many_arguments)]
-pub async fn send_goal(
+pub fn send_goal(
     s: &S,
     bot_id: &str,
     objective: &str,
@@ -429,6 +431,7 @@ pub async fn send_goal(
     upstream_command: Option<&str>,
     correlation_id: Option<&str>,
     hop_count: u8,
+    delivery: Option<&Value>,
 ) -> Result<Value> {
     let spec = s
         .botflow
@@ -516,6 +519,9 @@ pub async fn send_goal(
     {
         let mut db = s.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(request) = delivery {
+            v3_delivery::bind_launch(s, &tx, request, &run_id, &target)?;
+        }
         control::ensure_conversation(&tx, s, &conv_id)?;
         tx.execute(
             "INSERT INTO messages(conversation_id, channel_type, source_msg_id, sender_role, content, run_id, created_at)
@@ -579,15 +585,23 @@ pub async fn send_goal(
         "state": ActionState::Accepted.as_str(),
     });
 
+    let single_attempt = delivery.is_some();
     if target.node_id == s.node() {
         let svc = s.clone();
         let rid = run_id.clone();
         let corr = correlation_id.map(str::to_owned);
         tokio::spawn(async move {
             if let Err(err) =
-                execute_local_bot_action(&svc, &bot, &target, &rid, corr, hop_count).await
+                execute_local_bot_action(&svc, &bot, &target, &rid, corr, hop_count, single_attempt)
+                    .await
             {
                 eprintln!("v2 action `{rid}` failed: {err}");
+                if single_attempt && !err.is::<UnconfirmedExit>() {
+                    // Setup or post-processing failed with no live process.
+                    if let Err(e) = abort_stopped_delivery(&svc, &rid) {
+                        eprintln!("unable to record stopped delivery `{rid}`: {e}");
+                    }
+                }
             }
         });
     } else {
@@ -665,7 +679,9 @@ pub fn accept_remote_v2_goal(s: &S, v: &Value) -> Result<Value> {
     let corr = v["correlation_id"].as_str().map(str::to_owned);
     let hop = v["hop_count"].as_u64().unwrap_or(0) as u8;
     tokio::spawn(async move {
-        if let Err(err) = execute_local_bot_action(&svc, &bot, &target, &rid, corr, hop).await {
+        if let Err(err) =
+            execute_local_bot_action(&svc, &bot, &target, &rid, corr, hop, false).await
+        {
             eprintln!("remote executor v2 action `{rid}` error: {err}");
         }
     });
@@ -688,15 +704,16 @@ pub async fn cancel_goal(s: &Service, run_id: &str, reason: Option<&str>) -> Res
     let ts = now();
     {
         let db = s.db()?;
-        db.execute(
+        let changed = db.execute(
             "UPDATE runs
              SET desired_state = 'cancelled',
                  observed_state = ?1,
                  receipt_summary = COALESCE(?2, receipt_summary),
                  updated_at = ?3
-             WHERE run_id = ?4",
-            params![next_state.as_str(), reason, ts, run_id],
+             WHERE run_id = ?4 AND observed_state = ?5",
+            params![next_state.as_str(), reason, ts, run_id, current],
         )?;
+        anyhow::ensure!(changed == 1, "action state changed during cancellation");
     }
     s.rev_wake.notify_waiters();
     s.notify.notify_waiters();
@@ -730,6 +747,7 @@ async fn execute_local_bot_action(
     run_id: &str,
     correlation_id: Option<String>,
     hop_count: u8,
+    single_attempt: bool,
 ) -> Result<()> {
     let spec = s.botflow.as_ref().context("missing botflow spec")?;
     let conv_id = format!("bot:{}", bot.id);
@@ -789,11 +807,22 @@ async fn execute_local_bot_action(
                 8,
                 s.ws.config.context_policy.supervisor_active_budget_tokens,
             )?;
-            db.execute(
+            let started = db.execute(
                 "UPDATE runs SET observed_state = 'executing', target_slot_id = ?1, updated_at = ?2
                  WHERE run_id = ?3 AND desired_state != 'cancelled'",
                 params![current_target.template_name, now(), run_id],
             )?;
+            if started == 0 {
+                return finalize_terminal_state(
+                    s,
+                    &bot.id,
+                    &conv_id,
+                    run_id,
+                    ActionState::Canceled,
+                    "Canceled before launch",
+                    Vec::new(),
+                );
+            }
             db.execute(
                 "UPDATE bot_bindings SET active_template = ?1, active_core_group = ?2, compaction_epoch = ?3, last_active_at = ?4
                  WHERE bot_id = ?5",
@@ -872,6 +901,10 @@ async fn execute_local_bot_action(
         )
         .await;
 
+        if single_attempt && exec_res.as_ref().is_err_and(|e| e.is::<UnconfirmedExit>()) {
+            // Losing contact does not prove that it is safe to run a second writer.
+            return exec_res.map(|_| ());
+        }
         // Check if canceled while running.
         let desired_now: String = s.db()?.query_row(
             "SELECT desired_state FROM runs WHERE run_id = ?1",
@@ -949,7 +982,7 @@ async fn execute_local_bot_action(
                         &s.ws.root.join("runtime"),
                     )?;
                     if !verdict.passed {
-                        if verify_attempt < MAX_VERIFY_RETRIES {
+                        if !single_attempt && verify_attempt < MAX_VERIFY_RETRIES {
                             verify_attempt += 1;
                             verifier_feedback = Some(verdict.feedback);
                             continue;
@@ -996,6 +1029,23 @@ async fn execute_local_bot_action(
                     "exit_code={exit_code}: {}",
                     raw_output.chars().take(240).collect::<String>()
                 );
+                // An external effect may have occurred even with a clean worktree.
+                if single_attempt {
+                    let paths = if bot.checkpoint_files {
+                        finalize_run_checkpoints(&mut s.db()?, run_id, &workdir, &pre_snapshot)?
+                    } else {
+                        diff_worktree_paths(&workdir, &pre_snapshot)?
+                    };
+                    return finalize_terminal_state(
+                        s,
+                        &bot.id,
+                        &conv_id,
+                        run_id,
+                        ActionState::Aborted,
+                        &reason,
+                        paths,
+                    );
+                }
                 let decision = evaluate_failover_gate(
                     &mut s.db()?,
                     s.id(),
@@ -1120,6 +1170,32 @@ async fn execute_local_bot_action(
     }
 }
 
+fn abort_stopped_delivery(s: &Service, run: &str) -> Result<()> {
+    let mut db = s.db()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
+        "UPDATE runs SET observed_state='aborted', updated_at=?1,
+        receipt_summary='Delivery setup or completion failed' WHERE run_id=?2
+        AND observed_state IN ('accepted','executing','canceling','blocked_approval')",
+        params![now(), run],
+    )?;
+    if changed == 1 {
+        v3_delivery::finish_return(s, &tx, run)?;
+    }
+    tx.commit()?;
+    s.rev_wake.notify_waiters();
+    s.botflow_wake.notify_one();
+    Ok(())
+}
+
+#[derive(Debug)]
+struct UnconfirmedExit;
+impl std::fmt::Display for UnconfirmedExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker exit unconfirmed; automatic replay disabled")
+    }
+}
+
 async fn run_target_process(
     s: &Service,
     target: &ResolvedTarget,
@@ -1131,52 +1207,55 @@ async fn run_target_process(
     // If the target's `herdr-core` group daemon is live, launch in the private `hc` core first.
     if let Some(hc) = s.herdr_cores.get(&target.core_group) {
         if hc.available().await.is_ok() {
-            let term_addr = hc
-                .spawn_terminal(&TerminalSpawnSpec {
-                    run_id: run_id.to_owned(),
-                    name: None,
-                    template: None,
-                    argv: vec![target.command.clone(), prompt_body.to_owned()],
-                    prompt: None,
-                    cwd: workdir.canonicalize()?,
-                    env: env.clone(),
-                    labels: BTreeMap::from([(
-                        "tarla_template".into(),
-                        target.template_name.clone(),
-                    )]),
-                    parent: None,
-                    outlive_parent: false,
-                    notify: Vec::new(),
-                })
-                .await?;
-            {
-                let db = s.db()?;
-                db.execute(
-                    "UPDATE runs SET hc_terminal_id = ?1, updated_at = ?2 WHERE run_id = ?3",
-                    params![term_addr, now(), run_id],
-                )?;
-                db.execute(
-                    "UPDATE bot_bindings SET hc_terminal_addr = ?1, last_active_at = ?2
-                     WHERE active_node_id = ?3 AND active_template = ?4",
-                    params![term_addr, now(), s.node(), target.template_name],
-                )?;
-            }
-            loop {
-                let st = hc.status(run_id, &term_addr).await?;
-                if st.state == "exited" || st.exit_code.is_some() {
-                    let text = hc.read(run_id, &term_addr, 400).await.unwrap_or_default();
-                    return Ok((st.exit_code.unwrap_or(0), text));
-                }
-                if st.blocked_prompt().is_some() {
+            let run_in_terminal = async {
+                let term_addr = hc
+                    .spawn_terminal(&TerminalSpawnSpec {
+                        run_id: run_id.to_owned(),
+                        name: None,
+                        template: None,
+                        argv: vec![target.command.clone(), prompt_body.to_owned()],
+                        prompt: None,
+                        cwd: workdir.canonicalize()?,
+                        env: env.clone(),
+                        labels: BTreeMap::from([(
+                            "tarla_template".into(),
+                            target.template_name.clone(),
+                        )]),
+                        parent: None,
+                        outlive_parent: false,
+                        notify: Vec::new(),
+                    })
+                    .await?;
+                {
                     let db = s.db()?;
                     db.execute(
+                        "UPDATE runs SET hc_terminal_id = ?1, updated_at = ?2 WHERE run_id = ?3",
+                        params![term_addr, now(), run_id],
+                    )?;
+                    db.execute(
+                        "UPDATE bot_bindings SET hc_terminal_addr = ?1, last_active_at = ?2
+                     WHERE active_node_id = ?3 AND active_template = ?4",
+                        params![term_addr, now(), s.node(), target.template_name],
+                    )?;
+                }
+                loop {
+                    let st = hc.status(run_id, &term_addr).await?;
+                    if st.state == "exited" || st.exit_code.is_some() {
+                        let text = hc.read(run_id, &term_addr, 400).await.unwrap_or_default();
+                        return Ok::<_, anyhow::Error>((st.exit_code.unwrap_or(1), text));
+                    }
+                    if st.blocked_prompt().is_some() {
+                        let db = s.db()?;
+                        db.execute(
                         "UPDATE runs SET observed_state = 'blocked_approval', updated_at = ?1 WHERE run_id = ?2",
                         params![now(), run_id],
                     )?;
-                    s.rev_wake.notify_waiters();
+                        s.rev_wake.notify_waiters();
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
+            };
+            return run_in_terminal.await.context(UnconfirmedExit);
         }
     }
 
@@ -1184,6 +1263,7 @@ async fn run_target_process(
     let mut cmd = tokio::process::Command::new(&target.command);
     cmd.current_dir(workdir)
         .arg(prompt_body)
+        .env_clear()
         .envs(env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1191,7 +1271,7 @@ async fn run_target_process(
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn target command `{}`", target.command))?;
-    let output = child.wait_with_output().await?;
+    let output = child.wait_with_output().await.context(UnconfirmedExit)?;
     let code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1322,6 +1402,7 @@ fn finalize_terminal_state(
             ts
         ],
     )?;
+    v3_delivery::finish_return(s, &tx, run_id)?;
     tx.commit()?;
 
     if !s.is_supervisor() {
@@ -1338,7 +1419,7 @@ fn finalize_terminal_state(
     }
 
     s.rev_wake.notify_waiters();
-    s.botflow_wake.notify_waiters();
+    s.botflow_wake.notify_one();
     Ok(())
 }
 
@@ -1406,12 +1487,14 @@ pub fn accept_remote_v2_state(s: &Service, node: &str, v: &Value) -> Result<Valu
     }
     tx.commit()?;
     s.rev_wake.notify_waiters();
-    s.botflow_wake.notify_waiters();
+    s.botflow_wake.notify_one();
     Ok(json!({"run_id": run_id, "state": state}))
 }
 
 /// Background worker: delivers ready `botflow_inbox` items (respecting `debounce_ms`,
 /// `human_lease_active`, and single-flight per Bot) and reaps idle `hc` terminals after 30 minutes.
+/// There is one consumer. `notify_one` retains a wakeup during a tick, including
+/// events published just after the ready set was read. The timer covers debounce.
 pub async fn worker(s: S) {
     if s.botflow.is_none() {
         return;
@@ -1425,6 +1508,33 @@ pub async fn worker(s: S) {
             _ = tokio::time::sleep(Duration::from_millis(120)) => {}
         }
     }
+}
+
+// One index probe per configured binding, independent of the size of the backlog.
+// The result is just a hint: the transaction in claim_next_inbox chooses the row.
+fn due_bots(db: &Connection, now_ms: i64) -> Result<BTreeSet<String>> {
+    let mut stmt = db.prepare(
+        "SELECT b.bot_id FROM bot_bindings AS b
+         WHERE EXISTS (
+             SELECT 1 FROM botflow_inbox
+             WHERE status = 'queued' AND target_bot_id = b.bot_id AND deliver_after <= ?1
+         )",
+    )?;
+    let ids = stmt.query_map([now_ms], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+fn claim_if_ready(
+    db: &mut Connection,
+    bot_id: &str,
+    now_ms: i64,
+) -> Result<Option<tarla_botflow::InboxDelivery>> {
+    let Some(binding) = read_binding(db, bot_id)? else {
+        return Ok(None);
+    };
+    let held = binding.human_lease_active(now_ms / 1000);
+    let busy = !held && bot_has_active_run(db, &binding.conversation_id)?;
+    claim_next_inbox(db, bot_id, now_ms, held, busy)
 }
 
 async fn tick_botflow_and_reap(s: &S) -> Result<()> {
@@ -1441,9 +1551,11 @@ async fn tick_botflow_and_reap(s: &S) -> Result<()> {
     let bindings = list_bindings(&s.db()?)?;
     for b in &bindings {
         if b.active_node_id == s.node() && b.hc_terminal_addr.is_some() {
-            let idle_for = now_secs.saturating_sub(b.last_active_at) as u64;
-            let busy = bot_has_active_run(&s.db()?, &b.conversation_id)?;
-            if !busy && !b.human_lease_active(now_secs) && idle_for >= b.idle_reap_after_secs {
+            let idle_for = now_secs.saturating_sub(b.last_active_at).max(0) as u64;
+            if idle_for >= b.idle_reap_after_secs
+                && !b.human_lease_active(now_secs)
+                && !bot_has_active_run(&s.db()?, &b.conversation_id)?
+            {
                 if let (Some(addr), Some(hc)) = (
                     b.hc_terminal_addr.as_deref(),
                     s.herdr_cores.get(&b.active_core_group),
@@ -1462,19 +1574,9 @@ async fn tick_botflow_and_reap(s: &S) -> Result<()> {
     if !s.is_supervisor() {
         return Ok(());
     }
-    for bot in &spec.bots {
-        let (lease_active, busy) = {
-            let db = s.db()?;
-            let Some(binding) = read_binding(&db, &bot.id)? else {
-                continue;
-            };
-            let b_busy = bot_has_active_run(&db, &binding.conversation_id)?;
-            (binding.human_lease_active(now_secs), b_busy)
-        };
-        let delivery = {
-            let mut db = s.db()?;
-            claim_next_inbox(&mut db, &bot.id, now_ms, lease_active, busy)?
-        };
+    let due = due_bots(&s.db()?, now_ms)?;
+    for bot in spec.bots.iter().filter(|b| due.contains(&b.id)) {
+        let delivery = claim_if_ready(&mut s.db()?, &bot.id, now_ms)?;
         let Some(item) = delivery else {
             continue;
         };
@@ -1505,8 +1607,8 @@ async fn tick_botflow_and_reap(s: &S) -> Result<()> {
             upstream_cmd.as_deref(),
             Some(&item.correlation_id),
             item.hop_count,
-        )
-        .await?;
+            None,
+        )?;
     }
     Ok(())
 }
@@ -1565,6 +1667,76 @@ pub fn emit_botflow_port_event(
         now_ms,
     )?;
     s.rev_wake.notify_waiters();
-    s.botflow_wake.notify_waiters();
+    s.botflow_wake.notify_one();
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_inbox() -> Result<Connection> {
+        let db = tarla_memory::open(Path::new(":memory:"), "work")?;
+        db.execute_batch(
+            "INSERT INTO conversations(conversation_id,workspace_id,created_at,updated_at)
+             VALUES ('bot:rev','work',0,0);
+             INSERT INTO bot_bindings(bot_id,workspace_id,conversation_id,active_node_id,
+                active_core_group,active_template,human_lease_until,last_active_at)
+             VALUES ('rev','work','bot:rev','chief','core','template',11,0);
+             INSERT INTO botflow_inbox(inbox_id,target_bot_id,input_port,correlation_id,
+                hop_count,deliver_after,payload_json,status)
+             VALUES ('dropped','rev','port','c',1,0,'{}','dropped_oldest'),
+                    ('unknown','missing','port','c',1,0,'{}','queued'),
+                    ('late','rev','port','c',1,10000,'{}','queued');",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn readiness_is_a_hint_and_respects_debounce_and_human_lease() -> Result<()> {
+        let mut db = test_inbox()?;
+        assert!(due_bots(&db, 9999)?.is_empty());
+        assert!(claim_if_ready(&mut db, "missing", 10000)?.is_none());
+        assert_eq!(due_bots(&db, 10000)?, BTreeSet::from(["rev".to_owned()]));
+        assert!(claim_if_ready(&mut db, "rev", 10999)?.is_none());
+        // A producer may move the deadline after our readiness query.
+        db.execute(
+            "UPDATE botflow_inbox SET deliver_after=11001 WHERE inbox_id='late'",
+            [],
+        )?;
+        assert!(claim_if_ready(&mut db, "rev", 11000)?.is_none());
+        let delivery = claim_if_ready(&mut db, "rev", 11001)?.unwrap();
+        assert_eq!(delivery.inbox_id, "late");
+        assert!(due_bots(&db, 11001)?.is_empty());
+        assert!(claim_if_ready(&mut db, "rev", 11001)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn busy_and_unknown_runs_block_delivery_until_terminal() -> Result<()> {
+        let mut db = test_inbox()?;
+        db.execute_batch(
+            "INSERT INTO runs(run_id,workspace_id,conversation_id,supervisor_term,target_node_id,
+                target_slot_id,desired_state,observed_state,mission_packet_json,created_at,updated_at)
+             VALUES ('r','work','bot:rev',1,'chief','template','running','executing','{}',1,1);"
+        )?;
+        for state in [
+            "accepted",
+            "executing",
+            "blocked_approval",
+            "canceling",
+            "unknown",
+        ] {
+            db.execute("UPDATE runs SET observed_state=?1", [state])?;
+            assert!(bot_has_active_run(&db, "bot:rev")?);
+            assert!(!bot_has_active_run(&db, "bot:other")?);
+            assert!(claim_if_ready(&mut db, "rev", 11000)?.is_none());
+        }
+        for state in ["succeeded", "aborted", "failed", "cancelled", "canceled"] {
+            db.execute("UPDATE runs SET observed_state=?1", [state])?;
+            assert!(!bot_has_active_run(&db, "bot:rev")?);
+        }
+        assert!(claim_if_ready(&mut db, "rev", 11000)?.is_some());
+        Ok(())
+    }
 }

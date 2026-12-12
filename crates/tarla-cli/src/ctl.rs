@@ -3,7 +3,44 @@ use anyhow::{ensure, Context, Result};
 use clap::{Args, Subcommand};
 use reqwest::{Client as HttpClient, Method, Url};
 use serde_json::{json, Value};
-use std::env;
+use std::{
+    env,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+const MAX_INPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Args, Debug)]
+pub struct JsonInput {
+    /// File containing one JSON object (up to 2 MiB). Use "-" for standard input.
+    #[arg(long, value_name = "FILE|-")]
+    input: PathBuf,
+}
+
+impl JsonInput {
+    fn read(&self) -> Result<Vec<u8>> {
+        if self.input == Path::new("-") {
+            read_object(io::stdin().lock())
+        } else {
+            read_object(File::open(&self.input).context("cannot open --input file")?)
+        }
+    }
+}
+
+fn read_object(source: impl Read) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    source
+        .take((MAX_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .context("cannot read --input")?;
+    ensure!(buf.len() <= MAX_INPUT_BYTES, "--input exceeds 2 MiB");
+    let value: Value = serde_json::from_slice(&buf).context("--input must be valid JSON")?;
+    ensure!(value.is_object(), "--input must contain one JSON object");
+    // Preserve the original fields and number representations for the server's decoder.
+    Ok(buf)
+}
 
 #[derive(Args, Debug)]
 pub struct CtlArgs {
@@ -16,6 +53,10 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CtlCommand {
+    /// Submit a V3 delivery operation to the workspace supervisor.
+    Delivery(JsonInput),
+    /// Read a batch of recent transcripts from one V3 workspace snapshot.
+    Recent(JsonInput),
     /// (Master only) List online/offline nodes, herdr-core groups, Bot engines, quotas, and queue depths.
     Bots {
         #[arg(long)]
@@ -124,7 +165,7 @@ async fn send_ctl(
     run_env: &str,
     method: Method,
     segments: &[&str],
-    body: Option<Value>,
+    body: Option<Vec<u8>>,
     query: &[(&str, String)],
 ) -> Result<Value> {
     let mut url = base.clone();
@@ -145,12 +186,16 @@ async fn send_ctl(
         req = req.header("X-Tarla-Run-Id", run_env);
     }
     if let Some(b) = body {
-        req = req.json(&b);
+        req = req.header("Content-Type", "application/json").body(b);
     }
     let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
-    ensure!(status.is_success(), "API {status}: {text}");
+    ensure!(
+        status.is_success(),
+        "API {status}: {}",
+        text.replace(token, "[redacted]")
+    );
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -171,14 +216,23 @@ pub async fn run_ctl(
         .unwrap_or(0);
 
     macro_rules! call {
-        ($m:expr, $seg:expr, $body:expr, $q:expr $(,)?) => {
+        (raw $m:expr, $seg:expr, $body:expr, $q:expr) => {
             send_ctl(
                 http, base, workspace, token, &role, &bot_env, &run_env, $m, $seg, $body, $q,
             )
         };
+        ($m:expr, $seg:expr, $body:expr, $q:expr $(,)?) => {
+            call!(raw $m, $seg, $body.as_ref().map(serde_json::to_vec::<Value>).transpose()?, $q)
+        };
     }
 
     let output = match &args.command {
+        CtlCommand::Delivery(input) => {
+            call!(raw Method::POST, &["v3", "delivery"], Some(input.read()?), &[]).await?
+        }
+        CtlCommand::Recent(input) => {
+            call!(raw Method::POST, &["v3", "recent"], Some(input.read()?), &[]).await?
+        }
         CtlCommand::Bots { include_offline } => {
             call!(
                 Method::GET,
@@ -351,4 +405,58 @@ pub async fn run_ctl(
     // Spec §3.3: always emit compact single-line JSON for zero-overhead CLI parsing.
     println!("{}", serde_json::to_string(&output)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::io::Write;
+
+    #[test]
+    fn v3_commands_require_an_input_and_accept_stdin() {
+        for verb in ["delivery", "recent"] {
+            let parsed =
+                crate::Cli::try_parse_from(["tarla", "ctl", "--json", verb, "--input", "-"])
+                    .unwrap();
+            let crate::Command::Ctl(args) = parsed.command else {
+                panic!("expected ctl");
+            };
+            assert!(args.json);
+            match (verb, args.command) {
+                ("delivery", CtlCommand::Delivery(input))
+                | ("recent", CtlCommand::Recent(input)) => {
+                    assert_eq!(input.input, Path::new("-"));
+                }
+                _ => panic!("wrong command"),
+            }
+            assert!(crate::Cli::try_parse_from(["tarla", "ctl", verb]).is_err());
+        }
+    }
+
+    #[test]
+    fn file_input_round_trips_without_rewriting_fields() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let request = r#"{"op":"submit","fields":[1.00,"验收",false,null]}"#;
+        file.write_all(request.as_bytes()).unwrap();
+        let input = JsonInput {
+            input: file.path().to_owned(),
+        };
+        assert_eq!(input.read().unwrap(), request.as_bytes());
+    }
+
+    #[test]
+    fn rejects_trailing_objects_and_oversized_input_even_when_prefix_is_valid() {
+        for invalid in ["", "[{}]", "null", "{} {}", "1", "{"] {
+            assert!(read_object(invalid.as_bytes()).is_err());
+        }
+        let mut request = b"{}".to_vec();
+        request.resize(MAX_INPUT_BYTES, b' ');
+        assert!(read_object(request.as_slice()).is_ok());
+        request.push(b' ');
+        assert!(read_object(request.as_slice())
+            .unwrap_err()
+            .to_string()
+            .contains("2 MiB"));
+    }
 }

@@ -24,6 +24,8 @@ mod terminal;
 mod terminal_relay;
 mod transcript;
 mod v2_ctl;
+mod v3_delivery;
+mod v3_read;
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::{
@@ -465,6 +467,10 @@ async fn serve() -> Result<bool> {
 
     let routes = Router::new()
         .route("/v1/hello", get(sync::hello))
+        .route(
+            "/v3/recent",
+            post(v3_read::recent).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/v1/sync", get(sync::get_sync))
         .route("/v1/events", get(sync::sse_events))
         .route("/v1/conversations/{id}/draft", get(drafts::get))
@@ -495,6 +501,10 @@ async fn serve() -> Result<bool> {
             service.clone(),
             api::client_auth,
         ))
+        .route(
+            "/v3/delivery",
+            post(v3_delivery::handle).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/v2/ctl/bots", get(v2_ctl::list_bots))
         .route("/v2/ctl/bots/{id}/switch", post(v2_ctl::post_switch_engine))
         .route(
