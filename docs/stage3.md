@@ -10,6 +10,24 @@
 
 用 `tarla --workspace work run "$RUN_ID"` 查看任务的 `terminal_modes`。包含 `interactive` 时，可在上述命令末尾加 `--interactive` 输入按键，按 `Ctrl-]` 脱离。结构化运行的 Codex 和 Claude 工位仅支持旁观。要给它们下一条指令，在原会话运行 `tarla --workspace work chat "$CONVERSATION_ID" "继续检查编译结果"`。执行机还未确认允许输入或任务已经结束时，可从任务详情的 `terminal_input_hint` 查看原因。
 
+## 用 SSH 或 Mosh 接入
+
+`--transport` 只选择当前终端从客户端到登录主机的连接方式。默认 `ws` 保留原来的 WebSocket 直连或中继。普通会话消息仍用 HTTP(S)，事件走 `/v1/events` 的 SSE，断线后通过 `/v1/sync?since=…` 补齐。节点间同步继续使用配对接口。SSH 和 Mosh 不代替消息账本。
+
+| 场景 | 连接命令 |
+| --- | --- |
+| 已能访问 Tarla API，默认旁观 | `tarla --workspace work attach "$RUN_ID"` |
+| 通过 SSH 登录执行机旁观，保留原始输出 | `tarla --workspace work attach "$RUN_ID" --transport ssh --host worker` |
+| UDP 受限，需要输入 | `tarla --workspace work attach "$RUN_ID" --transport ssh --host dev@worker --interactive` |
+| 网络容易切换，程序频繁整屏重画 | `tarla --workspace work attach "$RUN_ID" --transport mosh --host worker --interactive` |
+| 只能登录主管机，主管上的 Core 监听 7400 | `tarla --workspace work attach "$RUN_ID" --transport mosh --host chief --remote-port 7400 --via-supervisor` |
+
+**登录与授权。** 先核验并保存主机密钥，两端准备好 `tarla`。使用明确授权的远端账户，该账户必须能够在目标工作空间运行普通的 `tarla attach`。使用主机名、`user@host` 或 SSH 配置中的别名。SSH 端口和身份文件由本机 OpenSSH 配置管理。Mosh 还要求本机有 `mosh` 和 `mosh-client`，远端有 `mosh-server`，两端支持 UTF-8，且 UDP 可达（默认端口范围 60000–61000）。优先在现有私网内使用，连接失败不会自动改协议、开放端口或重放按键。
+
+**数据路径。** 登录后，远端 CLI 以登录账户的工作空间凭据访问本机回环地址上的 Core，默认端口 7878。只传递工作空间名、运行编号、远端端口和选定的模式，远端按原流程申请一次性票据。本机 `--home`、`--url`、`TARLA_TOKEN` 不会转交登录主机。受限 Agent 凭据不能通过此命令切换登录身份。SSH 账户本身的权限必须单独管理。如仅有单次访问权限，请继续用原生票据通道，无需授予 shell 登录权。
+
+**选择传输方式。** SSH 交互和两种 Mosh 模式均需要真实终端。SSH 旁观可重定向输出。Mosh 先经 SSH 启动服务，再用 UDP 同步可见屏幕，允许跳过中间画面，不保证逐帧播放或完整保留滚屏历史。若希望减轻执行机到客户端的全屏流量，请优先登录执行机。登录主管只改变客户端到主管这一段。只读模式不会向任务发送按键。输入必须显式加 `--interactive`，仍受任务权限限制。交互时按 `Ctrl-]` 脱离。更换传输方式时重新连接同一个运行编号。
+
 ## 配置直连地址
 
 假设主管经私网访问执行机 `worker`，而客户端可以访问 `https://worker.example.net`。初次配对时，在主管上执行以下命令，随后按双机配对步骤配置执行机。已有配对可在停止主管后，为 `workspace.toml` 中对应的 `[[peers]]` 增加 `client_url = "https://worker.example.net"`，再启动主管。HTTPS 入口需要支持 WebSocket Upgrade。[双机配对步骤](../README.md#配对两台主机)

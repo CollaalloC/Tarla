@@ -214,6 +214,35 @@ def check_idle_cli_close(chief, rid):
                 proc.kill()
 
 
+def check_remote_login(chief, rid, repaint):
+    # Simulate a separate login environment. No daemon credentials, live SSH
+    # service, UDP permissions or programs on the runner are required.
+    with tempfile.TemporaryDirectory() as temp:
+        shim = Path(temp) / "ssh"
+        shim.write_text("""#!/usr/bin/env python3
+import os, sys
+assert not any(k.startswith("TARLA_") or k == "MOSH_KEY" for k in os.environ)
+i = sys.argv.index("--")
+assert "-T" in sys.argv[:i] and "-n" in sys.argv[:i]
+assert sys.argv[i+1:i+3] == ["lab", "tarla"]
+assert "--interactive" not in sys.argv and "--via-supervisor" in sys.argv
+os.environ["TARLA_HOME"] = os.environ["TEST_LOGIN_HOME"]
+os.execv(os.environ["TEST_CLIENT"], sys.argv[i+2:])
+""")
+        shim.chmod(0o700)
+        env = dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"],
+                   TEST_LOGIN_HOME=str(chief.home), TEST_CLIENT=str(BIN / "tarla"),
+                   TARLA_TOKEN="unrelated-local-key", TARLA_PAIR_TEST="private",
+                   TARLA_URL="http://127.0.0.1:1", TARLA_HOME=temp, MOSH_KEY="local-only")
+        args = [BIN / "tarla", "--workspace", chief.workspace, "attach", rid,
+                "--transport", "ssh", "--host", "lab", "--remote-port", str(chief.port),
+                "--via-supervisor"]
+        assert subprocess.check_output(args, env=env, timeout=10) == repaint
+        for restricted in (dict(TARLA_CTL_ROLE="worker"), dict(TARLA_TOKEN="ctl2.worker.example")):
+            denied = subprocess.run(args, env={**env, **restricted}, capture_output=True, timeout=10)
+            assert denied.returncode and b"scoped agents" in denied.stderr and not denied.stdout
+
+
 def check_routes(root):
     chief = Node(root, "chief", "supervisor_only")
     rid = "legacy-run"
@@ -237,6 +266,7 @@ def check_routes(root):
             db.execute("""INSERT INTO runs(run_id,workspace_id,conversation_id,supervisor_term,target_node_id,
                 target_slot_id,desired_state,observed_state,mission_packet_json,hc_terminal_id,created_at,updated_at)
                 VALUES(?,?,'chat',1,'worker','slot','running','running','{}','t1b',0,0)""", (rid, chief.workspace))
+        check_remote_login(chief, rid, peer.repaint)
         direct = ticket(chief, rid, route="auto")
         assert direct["route"] == "direct" and direct["node_url"] == public
         denied(lambda: ticket(chief, rid, mode="interactive", route="supervisor"), 409)

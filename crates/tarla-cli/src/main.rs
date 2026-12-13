@@ -1,6 +1,7 @@
 mod admin;
 mod ctl;
 mod provision;
+mod remote;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
@@ -166,6 +167,8 @@ enum Command {
         /// Relay the WebSocket over the supervisor's private route to the executor.
         #[arg(long)]
         via_supervisor: bool,
+        #[command(flatten)]
+        connection: remote::Connection,
     },
     /// Compact JSON commands for orchestration, delivery and recent transcripts.
     Ctl(ctl::CtlArgs),
@@ -236,6 +239,21 @@ impl Client {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // SSH login is a separate, explicit authority. Never open or copy local
+    // workspace credentials for a remote attach.
+    if let Command::Attach {
+        id,
+        interactive,
+        via_supervisor,
+        connection,
+    } = &cli.command
+    {
+        if let Some(client) =
+            connection.client(&cli.workspace, id, *interactive, *via_supervisor)?
+        {
+            return remote::run(client);
+        }
+    }
     let home = cli
         .home
         .or_else(|| {
@@ -380,7 +398,7 @@ async fn main() -> Result<()> {
         }
         Command::Unbind { conversation } => c.api(Method::PUT,
             &["v1", "conversations", &conversation, "binding"], Some(json!({"mode":"orchestrator"})), &[]).await?,
-        Command::Attach { id, interactive, via_supervisor } => return attach(&c, &id, interactive, via_supervisor).await,
+        Command::Attach { id, interactive, via_supervisor, .. } => return attach(&c, &id, interactive, via_supervisor).await,
         Command::Init { .. }
         | Command::Skills
         | Command::Supervisor { .. }
